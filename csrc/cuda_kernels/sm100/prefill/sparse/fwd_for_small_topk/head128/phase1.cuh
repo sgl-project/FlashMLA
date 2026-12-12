@@ -115,6 +115,10 @@ KernelTemplate<FWD_MODE, MODEL_TYPE, EXTRA_MODEL_TYPE>::sparse_attn_fwd_kernel_d
     ku::barrier_cluster_arrive_relaxed();
     ku::barrier_cluster_wait_acquire();
 
+    if constexpr (IS_PREFILL) {
+        cudaGridDependencySynchronize();
+    }
+
     struct OuterloopArgs {
         bool outer_loop_phase;
         int batch_idx, s_q_idx;
@@ -1054,6 +1058,24 @@ void KernelTemplate<FWD_MODE, MODEL_TYPE, EXTRA_MODEL_TYPE>::run(const ArgT& par
         grid_shape = dim3(2*params.s_q, 1, 1);
     }
 
+    if constexpr (IS_PREFILL) {
+        cudaLaunchAttribute attrs[2];
+        attrs[0].id = cudaLaunchAttributeClusterDimension;
+        attrs[0].val.clusterDim.x = 2;
+        attrs[0].val.clusterDim.y = 1;
+        attrs[0].val.clusterDim.z = 1;
+        attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[1].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t launch_config = {};
+        launch_config.gridDim = grid_shape;
+        launch_config.blockDim = dim3(NUM_THREADS, 1, 1);
+        launch_config.dynamicSmemBytes = smem_size;
+        launch_config.stream = params.stream;
+        launch_config.attrs = attrs;
+        launch_config.numAttrs = 2;
+        KU_CUDA_CHECK(cudaLaunchKernelEx(&launch_config, kernel, params, tma_params));
+        return;
+    }
     cutlass::ClusterLaunchParams launch_params = {
         grid_shape,
         dim3(NUM_THREADS, 1, 1),
