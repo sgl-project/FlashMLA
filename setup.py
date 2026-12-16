@@ -69,6 +69,13 @@ CUDA_KERNEL_SOURCES = [
     "csrc/cuda_kernels/sm100/prefill/sparse/fwd/head64/instantiations/phase1_h64_k512.cu",
     "csrc/cuda_kernels/sm100/prefill/sparse/fwd/head128/instantiations/phase1_k512.cu",
 
+    # sm100 sparse MQA prefill (bf16 [K|V] and 528B fp8 [K|V|scales], top-k split combine, fp8 gather)
+    "csrc/cuda_kernels/sm100/prefill/sparse/mqa/combine.cu",
+    "csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_bf16/phase1.cu",
+    "csrc/cuda_kernels/sm100/prefill/sparse/mqa/head128_bf16/phase1.cu",
+    "csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/phase1.cu",
+    "csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/gather.cu",
+
     # sm100 sparse prefill for small topk, and head128 decoding
     "csrc/cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/instantiations/phase1_k512.cu",
     "csrc/cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/instantiations/phase1_decode_k512_v41.cu",
@@ -105,7 +112,11 @@ def get_cuda_arch_flags(archs=None):
 # ptxas reports 20 bytes spill stores / 28 bytes spill loads in a 16-byte stack frame, on CUDA
 # 13.2/13.3/13.4 alike. Unchanged from upstream 0f11e17, whose own build fails its own check
 # here. Verified correct on sm_103a hardware, so this is a perf cost upstream ships, not a bug.
-KNOWN_UPSTREAM_FRAME_KERNELS = ("flash_fwd_splitkv_mla_fp8_sparse_kernel",)
+# The sparse MQA FP8 prefill spills too: 8-16 bytes in an 8-byte stack frame on CUDA 13.4.
+KNOWN_UPSTREAM_FRAME_KERNELS = (
+    "flash_fwd_splitkv_mla_fp8_sparse_kernel",
+    "sparse_mqa10head64_fp822sparse_attn_fwd_kernel",
+)
 
 
 def is_known_upstream_frame(mangled_name: str) -> bool:
