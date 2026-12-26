@@ -208,3 +208,69 @@ def test_sparse_mqa_fp8_split_cuda_graph(blackwell: torch.Generator, heads: int)
     ref = sparse_mqa_reference(q, decoded, indices, D**-0.5, sink, lengths)
     for actual, expected in zip(captured, ref):
         torch.testing.assert_close(actual.float(), expected.float(), atol=3e-3, rtol=2e-2)
+
+
+@pytest.mark.parametrize("num_splits", [1, 2])
+def test_sparse_mqa_clamps_lengths(blackwell, num_splits):
+    q, packed, decoded, indices, _, _ = _make_inputs(blackwell, 128, 4, 256, False)
+    lengths = torch.tensor([513, -1, 0, 257], device="cuda", dtype=torch.int32)
+    for fwd, kv in ((flash_mla.flash_mla_sparse_mqa_fwd, decoded),
+                    (flash_mla.flash_mla_sparse_mqa_fp8_fwd, packed)):
+        actual = fwd(q, kv, indices, D**-0.5, topk_length=lengths, num_splits=num_splits)
+        expected = fwd(q, kv, indices, D**-0.5, topk_length=lengths.clamp(0, 256), num_splits=num_splits)
+        for a, b in zip(actual, expected):
+            assert torch.equal(a, b)
+
+
+def test_sparse_mqa_empty_and_dtype(blackwell):
+    q, packed, decoded, indices, _, _ = _make_inputs(blackwell, 64, 2, 128, False)
+    for fwd, kv in ((flash_mla.flash_mla_sparse_mqa_fwd, decoded),
+                    (flash_mla.flash_mla_sparse_mqa_fp8_fwd, packed)):
+        out, maximum, lse = fwd(q[:0], kv, indices[:0], 1.0)
+        assert out.shape == q[:0].shape and maximum.shape == lse.shape == (0, 64)
+        with pytest.raises(RuntimeError, match="nonempty KV"):
+            fwd(q, kv[:0], indices, 1.0)
+    with pytest.raises(ValueError, match="bfloat16"):
+        flash_mla.flash_mla_sparse_mqa_fwd(q, decoded.float(), indices, 1.0)
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_sparse_mqa_alignment(blackwell, offset):
+    q, packed, decoded, indices, _, _ = _make_inputs(blackwell, 64, 2, 128, False)
+
+    def misaligned(x):
+        if offset:
+            return x.new_empty(x.numel() + 1)[1:].view_as(x)
+        return x.new_empty((*x.shape[:-1], x.size(-1) + 1))[..., :-1]
+
+    for fwd, kv in ((flash_mla.flash_mla_sparse_mqa_fwd, decoded),
+                    (flash_mla.flash_mla_sparse_mqa_fp8_fwd, packed)):
+        with pytest.raises(RuntimeError, match="q rows"):
+            fwd(misaligned(q), kv, indices, 1.0)
+        with pytest.raises(RuntimeError, match="kv rows"):
+            fwd(q, misaligned(kv), indices, 1.0)
+        with pytest.raises(RuntimeError, match="indices rows"):
+            fwd(q, kv, misaligned(indices), 1.0)
+
+
+def test_sparse_mqa_device_and_zero_scale():
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    current = torch.cuda.current_device()
+    device = torch.device("cuda", (current + 1) % torch.cuda.device_count())
+    kv = torch.zeros(1, 1, FP8_ROW_BYTES, device=device, dtype=torch.uint8)
+    rows = torch.tensor([0, -1, 1], device=device, dtype=torch.int32)
+    q = torch.ones(1, 64, D, device=device, dtype=torch.bfloat16)
+    indices = torch.full((1, 1, 128), -1, device=device, dtype=torch.int32)
+    indices[0, 0, 0] = 0
+    if torch.cuda.get_device_capability(device)[0] != 10:
+        with pytest.raises(RuntimeError, match="SM100f"):
+            flash_mla.sparse_mqa_fp8_gather_bf16(kv, rows)
+        with pytest.raises(RuntimeError, match="SM100f"):
+            flash_mla.flash_mla_sparse_mqa_fp8_fwd(q, kv, indices, 1.0)
+    else:
+        gathered = flash_mla.sparse_mqa_fp8_gather_bf16(kv, rows)
+        assert gathered.device == device and not gathered.count_nonzero()
+        for tensor in flash_mla.flash_mla_sparse_mqa_fp8_fwd(q, kv, indices, 1.0):
+            assert tensor.device == device and not tensor.count_nonzero()
+    assert torch.cuda.current_device() == current

@@ -47,6 +47,7 @@ CUTE_DEVICE TopkSlice get_topk_slice(const Params& params, int job_idx) {
   int topk_length = params.topk_length != nullptr
                         ? __ldg(params.topk_length + s_q_idx)
                         : params.topk;
+  topk_length = min(max(topk_length, 0), params.topk);
   if constexpr (std::is_same_v<Params, SparseMqaFwdParams>) {
     if (num_splits > 1) {
       int total_blocks = params.topk / B_TOPK;

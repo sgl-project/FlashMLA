@@ -249,6 +249,8 @@ std::vector<Tensor> sparse_mqa_prefill_interface(
     using bf16 = cutlass::bfloat16_t;
     constexpr int D = 256;
 
+    KU_CHECK_DEVICE(q);
+    torch::stable::accelerator::DeviceGuard device_guard(q.get_device_index());
     Arch arch = Arch();
     STD_TORCH_CHECK(arch.is_sm100f(),
                     "Sparse MQA prefill is only supported on SM100f");
@@ -269,7 +271,6 @@ std::vector<Tensor> sparse_mqa_prefill_interface(
                     "Sparse MQA prefill needs topk to be a positive multiple "
                     "of 128, got ", topk);
 
-    KU_CHECK_DEVICE(q);
     KU_CHECK_DEVICE(kv);
     KU_CHECK_DEVICE(indices);
     KU_CHECK_DEVICE(attn_sink);
@@ -299,8 +300,6 @@ std::vector<Tensor> sparse_mqa_prefill_interface(
     KU_CHECK_LAST_DIM_CONTIGUOUS(attn_sink);
     KU_CHECK_LAST_DIM_CONTIGUOUS(topk_length);
 
-    torch::stable::accelerator::DeviceGuard device_guard(q.get_device_index());
-
     Tensor out;
     if (out_.has_value()) {
         out = out_.value();
@@ -313,6 +312,26 @@ std::vector<Tensor> sparse_mqa_prefill_interface(
     Tensor lse = torch::stable::new_empty(q, {s_q, h_q}, ScalarType::Float);
     Tensor max_logits = torch::stable::new_empty(q, {s_q, h_q}, ScalarType::Float);
     KU_CHECK_CONTIGUOUS(out);
+
+    if (s_q == 0) {
+        return {out, max_logits, lse};
+    }
+    STD_TORCH_CHECK(s_kv > 0, "Sparse MQA prefill needs a nonempty KV cache");
+
+    // TMA accesses q, kv and out. KU_LDG_256 loads eight indices per lane.
+    STD_TORCH_CHECK((uintptr_t)q.data_ptr() % 16 == 0 &&
+                    q.stride(0) % 8 == 0 && q.stride(1) % 8 == 0,
+                    "q rows must be 16 B aligned");
+    STD_TORCH_CHECK((uintptr_t)kv.data_ptr() % 16 == 0 &&
+                    kv.stride(0) % (is_fp8 ? 16 : 8) == 0,
+                    "kv rows must be 16 B aligned");
+    STD_TORCH_CHECK(!is_fp8 || kv.stride(0) >= FP8_ROW_BYTES,
+                    "FP8 kv row stride must be at least ", FP8_ROW_BYTES);
+    STD_TORCH_CHECK((uintptr_t)out.data_ptr() % 16 == 0,
+                    "out must be 16 B aligned");
+    STD_TORCH_CHECK((uintptr_t)indices.data_ptr() % 32 == 0 &&
+                    indices.stride(0) % 8 == 0,
+                    "indices rows must be 32 B aligned");
 
     // Split the top-k list of each query when the queries alone leave SMs idle,
     // keeping at least 256 indices per split.
@@ -424,6 +443,8 @@ void sparse_mqa_fp8_gather_bf16_interface(
     STD_TORCH_CHECK((int64_t)out.data_ptr() % 16 == 0 && out.stride(0) % 8 == 0,
                     "out rows must be 16 B aligned");
     torch::stable::accelerator::DeviceGuard device_guard(kv.get_device_index());
+    STD_TORCH_CHECK(Arch().is_sm100f(),
+                    "Sparse MQA FP8 gather is only supported on SM100f");
     sm100::prefill::sparse_mqa::head64_fp8::run_gather_mqa_fp8_rows(
         (const uint8_t*)kv.data_ptr(), kv.stride(0), s_kv,
         (const int*)rows.data_ptr(), num_rows, out.data_ptr(), out.stride(0),

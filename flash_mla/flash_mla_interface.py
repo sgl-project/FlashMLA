@@ -366,6 +366,35 @@ def flash_mla_sparse_fwd(
     )
 
 
+def _sparse_mqa_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    attn_sink: Optional[torch.Tensor],
+    topk_length: Optional[torch.Tensor],
+    out: Optional[torch.Tensor],
+    num_splits: Optional[int],
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if q.dim() != 3 or q.shape[-1] != 256 or not 1 <= q.shape[1] <= 128:
+        raise ValueError(
+            f"Sparse MQA prefill needs q of shape [s_q, 1 to 128, 256], got {list(q.shape)}"
+        )
+    if num_splits is not None and num_splits < 1:
+        raise ValueError(f"num_splits must be None or at least 1, got {num_splits}")
+    results = get_ops(use_legacy=False).sparse_mqa_prefill_fwd(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        attn_sink,
+        topk_length,
+        out,
+        0 if num_splits is None else num_splits,
+    )
+    return cast(Tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple(results))
+
+
 def flash_mla_sparse_mqa_fwd(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -385,7 +414,8 @@ def flash_mla_sparse_mqa_fwd(
 
     Arguments:
         q: (s_q, h_q, 256), bfloat16, 1 <= h_q <= 128.
-        kv: (s_kv, 1, 512), bfloat16 rows laid out [K (256) | V (256)]; rows may be strided.
+        kv: (s_kv, 1, 512), bfloat16 rows laid out [K (256) | V (256)].
+            Q, KV and output rows require 16-byte alignment, indices rows 32-byte alignment.
         indices: (s_q, 1, topk), int32, topk a positive multiple of 128. Invalid indices should be -1 or >= s_kv.
         sm_scale: float.
         attn_sink: Optional (h_q,), float32.
@@ -396,27 +426,11 @@ def flash_mla_sparse_mqa_fwd(
     Return:
         (output (s_q, h_q, 256) bfloat16, max_logits (s_q, h_q) float32, lse (s_q, h_q) float32)
     """
-    if q.dim() != 3 or q.shape[-1] != 256 or not 1 <= q.shape[1] <= 128:
+    if kv.dim() != 3 or kv.shape[1:] != (1, 512) or kv.dtype != torch.bfloat16:
         raise ValueError(
-            f"Sparse MQA prefill needs q of shape [s_q, 1 to 128, 256], got {list(q.shape)}"
+            f"Sparse MQA prefill needs bfloat16 [K | V] rows of shape [s_kv, 1, 512], got {kv.dtype} {list(kv.shape)}"
         )
-    if kv.dim() != 3 or kv.shape[1:] != (1, 512):
-        raise ValueError(
-            f"Sparse MQA prefill needs [K | V] rows of shape [s_kv, 1, 512], got {list(kv.shape)}"
-        )
-    if num_splits is not None and num_splits < 1:
-        raise ValueError(f"num_splits must be None or at least 1, got {num_splits}")
-    results = get_ops(use_legacy=False).sparse_mqa_prefill_fwd(
-        q,
-        kv,
-        indices,
-        sm_scale,
-        attn_sink,
-        topk_length,
-        out,
-        0 if num_splits is None else num_splits,
-    )
-    return cast(Tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple(results))
+    return _sparse_mqa_fwd(q, kv, indices, sm_scale, attn_sink, topk_length, out, num_splits)
 
 
 def flash_mla_sparse_mqa_fp8_fwd(
@@ -446,27 +460,11 @@ def flash_mla_sparse_mqa_fp8_fwd(
     Return:
         (output (s_q, h_q, 256) bfloat16, max_logits (s_q, h_q) float32, lse (s_q, h_q) float32)
     """
-    if q.dim() != 3 or q.shape[-1] != 256 or not 1 <= q.shape[1] <= 128:
-        raise ValueError(
-            f"Sparse MQA prefill needs q of shape [s_q, 1 to 128, 256], got {list(q.shape)}"
-        )
     if kv.dim() != 3 or kv.shape[1:] != (1, 528) or kv.dtype != torch.uint8:
         raise ValueError(
             f"FP8 sparse MQA prefill needs uint8 rows of shape [s_kv, 1, 528], got {kv.dtype} {list(kv.shape)}"
         )
-    if num_splits is not None and num_splits < 1:
-        raise ValueError(f"num_splits must be None or at least 1, got {num_splits}")
-    results = get_ops(use_legacy=False).sparse_mqa_prefill_fwd(
-        q,
-        kv,
-        indices,
-        sm_scale,
-        attn_sink,
-        topk_length,
-        out,
-        0 if num_splits is None else num_splits,
-    )
-    return cast(Tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple(results))
+    return _sparse_mqa_fwd(q, kv, indices, sm_scale, attn_sink, topk_length, out, num_splits)
 
 
 def sparse_mqa_fp8_gather_bf16(
