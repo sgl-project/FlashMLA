@@ -14,6 +14,7 @@ SparseMqaFwdParams).
 #include <cutlass/cuda_host_adapter.hpp>
 
 #include "config.h"
+#include "../launch.cuh"
 
 namespace sm100::prefill::sparse_mqa::head64_bf16 {
 
@@ -329,8 +330,7 @@ void KernelTemplate::run(const SparseMqaFwdParams& params) {
   auto kernel = &sparse_attn_fwd_kernel<KernelTemplate, decltype(tma_params)>;
 
   constexpr size_t smem_size = sizeof(SharedMemoryPlan);
-  KU_CUDA_CHECK(cudaFuncSetAttribute(
-      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+  configure_smem<KernelTemplate>((const void*)kernel);
 
   int num_jobs = params.s_q * params.num_splits;
   kernel<<<num_jobs, NUM_THREADS, smem_size, params.stream>>>(params,

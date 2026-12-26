@@ -23,8 +23,8 @@ __global__ void __launch_bounds__(256)
     const uint8_t* src = kv + (int64_t)index * kv_row_stride;
     const uint2 data = __ldg((const uint2*)(src + col));
     // Exact: the scale of these 128 values is a power of two
-    const nv_bfloat16 scale =
-        __float2bfloat16_rn(__ldg((const float*)(src + 512) + col / 128));
+    const auto scale =
+        mqa_scale_e8m0(__ldg((const float*)(src + 512) + col / 128));
     CUTE_UNROLL
     for (int i = 0; i < 4; ++i) {
       result[i] =

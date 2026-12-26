@@ -112,10 +112,8 @@ def get_cuda_arch_flags(archs=None):
 # ptxas reports 20 bytes spill stores / 28 bytes spill loads in a 16-byte stack frame, on CUDA
 # 13.2/13.3/13.4 alike. Unchanged from upstream 0f11e17, whose own build fails its own check
 # here. Verified correct on sm_103a hardware, so this is a perf cost upstream ships, not a bug.
-# The sparse MQA FP8 prefill spills too: 8-16 bytes in an 8-byte stack frame on CUDA 13.4.
 KNOWN_UPSTREAM_FRAME_KERNELS = (
     "flash_fwd_splitkv_mla_fp8_sparse_kernel",
-    "sparse_mqa10head64_fp822sparse_attn_fwd_kernel",
 )
 
 

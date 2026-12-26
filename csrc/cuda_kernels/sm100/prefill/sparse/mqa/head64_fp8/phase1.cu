@@ -35,9 +35,11 @@ I/O: See SparseMqaFwdParams in kernels/params.h
 #include "phase1.h"
 
 #include <cutlass/arch/arch.h>
+#include <cutlass/arch/reg_reconfig.h>
 #include <cutlass/cuda_host_adapter.hpp>
 
 #include "config.h"
+#include "../launch.cuh"
 
 namespace sm100::prefill::sparse_mqa::head64_fp8 {
 
@@ -97,9 +99,13 @@ __device__ void KernelTemplate::sparse_attn_fwd_kernel_devfunc(
   };
 
   RingBufferState rs;
+  // Reserve 160 registers per softmax thread and 120 per dequant
+  // thread. The remaining 112 per thread cover MMA, masks, CLC and TMA.
   if (warpgroup_idx == 0) {
+    cutlass::arch::warpgroup_reg_alloc<160>();
     softmax_and_epilogue<NUM_BUFS>(params, plan, tma_params, run_outer_loop);
   } else if (warpgroup_idx <= 2) {
+    cutlass::arch::warpgroup_reg_dealloc<120>();
     // Dequant warpgroups: raw rows -> bf16 K tile (warpgroup 1, raw bytes
     // [0, 256) and scales 0-1 of each row) or V tile (warpgroup 2, raw bytes
     // [256, 512) and scales 2-3). 8 threads per row cover one 128 B
@@ -207,13 +213,12 @@ __device__ void KernelTemplate::sparse_attn_fwd_kernel_devfunc(
         CUTE_UNROLL
         for (int local_row = 0; local_row < ROWS_PER_GROUP; ++local_row) {
           // Exact: the scales are powers of two
-          const nv_bfloat16 scale_lo = __float2bfloat16_rn(scales[local_row].x);
-          const nv_bfloat16 scale_hi = __float2bfloat16_rn(scales[local_row].y);
+          const auto scale_lo = mqa_scale_e8m0(scales[local_row].x);
+          const auto scale_hi = mqa_scale_e8m0(scales[local_row].y);
           CUTE_UNROLL
           for (int step = 0; step < NUM_STEPS; ++step) {
             // Columns [step * 64, +64) use the scale of their 128-column half
-            const nv_bfloat16 scale =
-                step < NUM_STEPS / 2 ? scale_lo : scale_hi;
+            const auto scale = step < NUM_STEPS / 2 ? scale_lo : scale_hi;
             ku::nvbf16x2 out[4];
             CUTE_UNROLL
             for (int i = 0; i < 4; ++i) {
@@ -235,6 +240,7 @@ __device__ void KernelTemplate::sparse_attn_fwd_kernel_devfunc(
       }
     });
   } else {
+    cutlass::arch::warpgroup_reg_dealloc<112>();
     if (warp_idx == 12 && elect_one_sync()) {
       // MMA warp
       TiledMMA tiled_mma_P = TiledMMA_P{};
@@ -410,8 +416,7 @@ void KernelTemplate::run(const SparseMqaFwdParams& params) {
   auto kernel = &sparse_attn_fwd_kernel<KernelTemplate, decltype(tma_params)>;
 
   constexpr size_t smem_size = sizeof(SharedMemoryPlan);
-  KU_CUDA_CHECK(cudaFuncSetAttribute(
-      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+  configure_smem<KernelTemplate>((const void*)kernel);
 
   int num_jobs = params.s_q * params.num_splits * num_head_blocks;
   kernel<<<num_jobs, NUM_THREADS, smem_size, params.stream>>>(params,

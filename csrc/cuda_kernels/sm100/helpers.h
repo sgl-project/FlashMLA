@@ -110,11 +110,13 @@ ku::nvbf16x2 fp8x2_to_bf16x2_with_scale(ku::nve4m3x2 data, __nv_fp8_e8m0 scale_e
 #endif
 }
 
-// 2x fp8_e4m3 -> 2x bf16, multiplied by a pre-converted bf16 scale
+// Sparse MQA stores power-of-two scales as FP32. A zero scale has zero
+// data, so the ue8m0 encoding of 2^-127 also produces an exact zero.
 CUTE_DEVICE
-ku::nvbf16x2 fp8x2_to_bf16x2_with_scale(ku::nve4m3x2 data, ku::nvbf16 scale) {
-    const ku::nvbf16x2 scale2 = {scale, scale};
-    return __hmul2(fp8x2_to_bf16x2(data), scale2);
+__nv_fp8_e8m0 mqa_scale_e8m0(float scale) {
+    __nv_fp8_e8m0 result;
+    result.__x = static_cast<uint8_t>(__float_as_uint(scale) >> 23);
+    return result;
 }
 
 // 8x fp4_e2m1 (packed in 32 bits, 2 per byte) -> 4x bf16x2

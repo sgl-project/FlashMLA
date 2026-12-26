@@ -31,6 +31,7 @@ I/O: See SparseMqaFwdParams in params.h
 #include "cuda_kernels/sm100/common_subroutine.h"
 
 #include "config.h"
+#include "../launch.cuh"
 
 namespace sm100::prefill::sparse_mqa::head128_bf16 {
 
@@ -752,8 +753,7 @@ void run_sparse_fwd_phase1_kernel(const SparseMqaFwdParams& params) {
   auto kernel = &sparse_attn_fwd_kernel<Kernel, decltype(tma_params)>;
 
   constexpr size_t smem_size = sizeof(typename Kernel::SharedMemoryPlan);
-  KU_CUDA_CHECK(cudaFuncSetAttribute(
-      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+  configure_smem<KernelTemplate>((const void*)kernel);
 
   cutlass::ClusterLaunchParams launch_params = {
       dim3(2 * params.s_q * params.num_splits, 1, 1),
