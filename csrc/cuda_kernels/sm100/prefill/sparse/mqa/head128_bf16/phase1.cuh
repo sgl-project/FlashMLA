@@ -6,18 +6,13 @@ instructions and Tensor Memory (TMEM). Two-CTA cluster design: B_H=128 split
 across 2 CTAs, B_TOPK=128 split across 2 CTAs. The pipeline interleaves KV copy
 (TMA), Q*K^T MMA, and softmax scale/exp operations.
 
-Template parameters:
-  D_QK         — Head dimension for QK (512 or 576; 256 for sparse MQA)
-  D_V          — Head dimension for V (512; 256 for sparse MQA, where each kv
-                 row is [K | V], see KernelTemplate::K_THEN_V)
-
 Grid: [2*s_q*num_splits, 1, 1], Cluster: [2, 1, 1]
 
 Sparse MQA also supports 64 < h_q < 128 (Q rows >= h_q are zero-filled by TMA,
 and outputs of those rows are not written) and the top-k split (see
 SparseMqaFwdParams).
 
-I/O: See SparseAttnFwdParams in kernels/params.h
+I/O: See SparseMqaFwdParams in params.h
 */
 #pragma once
 #include "phase1.h"
@@ -40,17 +35,6 @@ I/O: See SparseAttnFwdParams in kernels/params.h
 namespace sm100::prefill::sparse_mqa::head128_bf16 {
 
 using namespace cute;
-
-CUTE_DEVICE int32x8_t ldg_256_indices(void* src_ptr) {
-  int32x8_t val;
-  asm volatile(
-      "ld.global.nc.L1::evict_normal.L2::evict_normal.L2::256B.v8.s32 {%0, %1, "
-      "%2, %3, %4, %5, %6, %7}, [%8];"
-      : "=r"(val.a0), "=r"(val.a1), "=r"(val.a2), "=r"(val.a3), "=r"(val.a4),
-        "=r"(val.a5), "=r"(val.a6), "=r"(val.a7)
-      : "l"(src_ptr));
-  return val;
-}
 
 /*
 Pipeline Overview:
@@ -86,10 +70,9 @@ V(n-1)             scale(O) w.r.t P(n-1)
         O += S(n-1)V(n-1)
 */
 
-template <int D_QK, int D_V_>
 template <typename TmaParams>
-__device__ void KernelTemplate<D_QK, D_V_>::sparse_attn_fwd_kernel_devfunc(
-    const Params& params, const TmaParams& tma_params) {
+__device__ void KernelTemplate::sparse_attn_fwd_kernel_devfunc(
+    const SparseMqaFwdParams& params, const TmaParams& tma_params) {
 #if (defined(__CUDA_ARCH__) &&                           \
      (__CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200)) || \
     (defined(__CLION_IDE__) || defined(__VSCODE_IDE__))
@@ -100,7 +83,7 @@ __device__ void KernelTemplate<D_QK, D_V_>::sparse_attn_fwd_kernel_devfunc(
   const int lane_idx = threadIdx.x % 32;
   const int num_k_blocks = slice.num_blocks;  // num_k_blocks always >= 1
   // A split writes its partial results to the FP32 accumulators
-  const bool is_split = get_num_splits(params) > 1;
+  const bool is_split = params.num_splits > 1;
   const int warpgroup_idx = __shfl_sync(0xffffffff, threadIdx.x / 128, 0);
   const int idx_in_warpgroup = threadIdx.x % 128;
 
@@ -344,16 +327,13 @@ __device__ void KernelTemplate<D_QK, D_V_>::sparse_attn_fwd_kernel_devfunc(
     const bool is_padding_row = row >= params.h_q;
     if (idx_in_warpgroup < 64 && !is_padding_row) {
       float cur_lse = logf(li) + mi * CUDART_LN2_F;
-      if constexpr (K_THEN_V) {
-        if (is_split) {
-          // -inf when the slice has no valid index
-          int accum_index =
-              (slice.split_idx * params.s_q + s_q_idx) * params.h_q + row;
-          params.max_logits_accum[accum_index] = real_mi * CUDART_LN2_F;
-          params.lse_accum[accum_index] = cur_lse;
-        }
-      }
-      if (!is_split) {
+      if (is_split) {
+        // -inf when the slice has no valid index
+        int accum_index =
+            (slice.split_idx * params.s_q + s_q_idx) * params.h_q + row;
+        params.max_logits_accum[accum_index] = real_mi * CUDART_LN2_F;
+        params.lse_accum[accum_index] = cur_lse;
+      } else {
         int global_index = s_q_idx * params.h_q + row;
         cur_lse = cur_lse == -CUDART_INF_F ? +CUDART_INF_F : cur_lse;
         params.max_logits[global_index] = real_mi * CUDART_LN2_F;
@@ -407,27 +387,25 @@ __device__ void KernelTemplate<D_QK, D_V_>::sparse_attn_fwd_kernel_devfunc(
         cutlass::arch::fence_view_async_tmem_load();
       }
 
-      if constexpr (K_THEN_V) {
-        if (is_split) {
-          // Store the FP32 partial output of this row directly
-          if (!is_padding_row) {
-            int col = (idx_in_warpgroup / 64) * (D_V / 2) + k * B_EPI;
-            float4* o_accum_ptr =
-                (float4*)(params.o_accum +
-                          ((int64_t)(slice.split_idx * params.s_q + s_q_idx) *
-                               params.h_q +
-                           row) *
-                              D_V +
-                          col);
-            CUTE_UNROLL
-            for (int i = 0; i < B_EPI / 4; ++i) {
-              float2 lo = ku::float2_mul(o[i * 2], output_scale_float2);
-              float2 hi = ku::float2_mul(o[i * 2 + 1], output_scale_float2);
-              o_accum_ptr[i] = make_float4(lo.x, lo.y, hi.x, hi.y);
-            }
+      if (is_split) {
+        // Store the FP32 partial output of this row directly
+        if (!is_padding_row) {
+          int col = (idx_in_warpgroup / 64) * (D_V / 2) + k * B_EPI;
+          float4* o_accum_ptr =
+              (float4*)(params.o_accum +
+                        ((int64_t)(slice.split_idx * params.s_q + s_q_idx) *
+                             params.h_q +
+                         row) *
+                            D_V +
+                        col);
+          CUTE_UNROLL
+          for (int i = 0; i < B_EPI / 4; ++i) {
+            float2 lo = ku::float2_mul(o[i * 2], output_scale_float2);
+            float2 hi = ku::float2_mul(o[i * 2 + 1], output_scale_float2);
+            o_accum_ptr[i] = make_float4(lo.x, lo.y, hi.x, hi.y);
           }
-          continue;
         }
+        continue;
       }
 
       // Convert and store
@@ -697,21 +675,9 @@ __device__ void KernelTemplate<D_QK, D_V_>::sparse_attn_fwd_kernel_devfunc(
         CUTE_NO_UNROLL
         for (int k = 0; k < num_k_blocks; ++k) {
           int cur_buf = k % NUM_BUFS;
-          int32x8_t indices =
-              ldg_256_indices(gIndices + k * B_TOPK + lane_idx * 8);
-          auto is_valid = [&](int rel_pos_in_lane, int index) -> char {
-            int abs_pos = (slice.first_block + k) * B_TOPK + lane_idx * 8 +
-                          rel_pos_in_lane;
-            bool in_slice = K_THEN_V ? abs_pos >= slice.valid_begin &&
-                                           abs_pos < slice.valid_end
-                                     : abs_pos < slice.valid_end;
-            return index >= 0 && index < params.s_kv && in_slice;
-          };
-          char is_ks_valid_mask =
-              is_valid(7, indices.a7) << 7 | is_valid(6, indices.a6) << 6 |
-              is_valid(5, indices.a5) << 5 | is_valid(4, indices.a4) << 4 |
-              is_valid(3, indices.a3) << 3 | is_valid(2, indices.a2) << 2 |
-              is_valid(1, indices.a1) << 1 | is_valid(0, indices.a0) << 0;
+          char is_ks_valid_mask = load_indices_and_generate_mask_in_range(
+              lane_idx, gIndices + k * B_TOPK, params.s_kv,
+              (slice.first_block + k) * B_TOPK, slice.valid_begin, slice.valid_end);
 
           plan.bar_k_valid_free[cur_buf].wait((k / NUM_BUFS) & 1 ^ 1);
           plan.is_k_valid[cur_buf][lane_idx] = is_ks_valid_mask;
@@ -731,24 +697,18 @@ __device__ void KernelTemplate<D_QK, D_V_>::sparse_attn_fwd_kernel_devfunc(
 template <typename Kernel, typename TmaParams>
 __global__ void __launch_bounds__(Kernel::NUM_THREADS, 1, 2)
     sparse_attn_fwd_kernel(
-        __grid_constant__ const typename Kernel::Params params,
+        __grid_constant__ const SparseMqaFwdParams params,
         __grid_constant__ const TmaParams tma_params) {
   Kernel::sparse_attn_fwd_kernel_devfunc(params, tma_params);
 }
 
-template <int D_QK, int D_V>
-void run_sparse_fwd_phase1_kernel(const SparseFwdParamsT<D_QK>& params) {
-  using Kernel = KernelTemplate<D_QK, D_V>;
-
+void run_sparse_fwd_phase1_kernel(const SparseMqaFwdParams& params) {
+  using Kernel = KernelTemplate;
   KU_ASSERT(params.h_kv == 1);
-  KU_ASSERT(params.topk % Kernel::B_TOPK ==
-            0);  // To save some boundry checkings
-  // Sparse MQA pads 64 < h_q < 128 inside the kernel
-  KU_ASSERT(Kernel::K_THEN_V
-                ? params.h_q > Kernel::B_H / 2 && params.h_q <= Kernel::B_H
-                : params.h_q == Kernel::B_H);
-  KU_ASSERT(params.d_qk == D_QK);
-  KU_ASSERT(params.d_v == D_V);
+  KU_ASSERT(params.topk % Kernel::B_TOPK == 0);
+  KU_ASSERT(params.h_q > Kernel::B_H / 2 && params.h_q <= Kernel::B_H);
+  KU_ASSERT(params.d_qk == Kernel::D_Q);
+  KU_ASSERT(params.d_v == Kernel::D_V);
 
   // The TMA descriptors cover the real h_q rows, so that loads zero-fill and
   // stores skip the rows >= h_q, while the kernel indexes B_H rows
@@ -758,7 +718,7 @@ void run_sparse_fwd_phase1_kernel(const SparseFwdParamsT<D_QK>& params) {
       make_tensor(make_gmem_ptr((bf16*)params.q),
                   make_layout(shape_Q, make_stride(params.stride_q_h_q, _1{},
                                                    params.stride_q_s_q))),
-      (typename Kernel::SmemLayoutQTiles<D_QK / 64>){});
+      (typename Kernel::SmemLayoutQTiles<Kernel::D_Q / 64>){});
   shape_Q = make_shape(Kernel::B_H, params.d_qk, params.s_q);
 
   auto shape_O = make_shape(params.h_q, params.d_v, params.s_q);
@@ -796,7 +756,7 @@ void run_sparse_fwd_phase1_kernel(const SparseFwdParamsT<D_QK>& params) {
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
 
   cutlass::ClusterLaunchParams launch_params = {
-      dim3(2 * params.s_q * get_num_splits(params), 1, 1),
+      dim3(2 * params.s_q * params.num_splits, 1, 1),
       dim3(Kernel::NUM_THREADS, 1, 1), dim3(2, 1, 1), smem_size, params.stream};
   KU_CUTLASS_CHECK(cutlass::launch_kernel_on_cluster(
       launch_params, (void*)kernel, params, tma_params));

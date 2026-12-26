@@ -86,11 +86,6 @@ struct SparseMqaFwdParams : SparseAttnFwdParams {
     float* __restrict__ max_logits_accum;  // [num_splits, s_q, h_q]
 };
 
-// d_qk = 256 selects sparse MQA in the SM100 sparse prefill kernels
-template <int D_QK>
-using SparseFwdParamsT =
-    std::conditional_t<D_QK == 256, SparseMqaFwdParams, SparseAttnFwdParams>;
-
 // Tile scheduling metadata for split-KV decoding. Each entry describes
 // the work assignment for one SM partition (i.e. a contiguous range of requests and KV blocks).
 #ifdef FLASH_MLA_IS_BUILD_ON_CUDA

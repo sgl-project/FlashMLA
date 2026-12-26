@@ -20,19 +20,10 @@ struct TmaParams {
   CUtensorMap tensor_map_kv;
 };
 
-template <int D_QK, int D_V_>
 struct KernelTemplate {
-  // MLA (D_QK 512 or 576, D_V 512): V is the first 512 columns of K.
-  // Sparse MQA (D_QK = D_V = 256): each kv row is [K (256) | V (256)].
-  static constexpr bool K_THEN_V = D_QK == 256;
-  using Params = SparseFwdParamsT<D_QK>;  // Sparse MQA adds the top-k split
-  static_assert(K_THEN_V ? D_V_ == 256
-                         : (D_QK == 512 || D_QK == 576) && D_V_ == 512);
-  static constexpr int D_Q = D_QK;
-  static constexpr int D_K = D_QK;
-  static constexpr int D_V = D_V_;
-  static constexpr int V_COL = K_THEN_V ? D_QK : 0;  // First V column in a row
-  static constexpr int D_KV_ROW = K_THEN_V ? D_QK + D_V : D_QK;
+  static constexpr int D_Q = 256, D_K = 256, D_V = 256;
+  static constexpr int V_COL = D_K;
+  static constexpr int D_KV_ROW = D_K + D_V;
   static constexpr float MAX_INIT_VAL =
       -1e30;  // We use this number as the initial value for mi (max logits) to
               // avoid -inf - (-inf) = nan
@@ -43,21 +34,21 @@ struct KernelTemplate {
   // K and V shared memory buffers. The 256-wide sparse MQA tiles are small
   // enough to double-buffer, which overlaps the gather of the next block with
   // the current QK^T (resp. SV) MMA.
-  static constexpr int NUM_KV_BUFS = K_THEN_V ? 2 : 1;
+  static constexpr int NUM_KV_BUFS = 2;
   static_assert(NUM_KV_BUFS <= NUM_BUFS);
   static constexpr int NUM_THREADS =
       256 + 128 +
       128;  // 128 scale & exp threads, 128x2 TMA threads, 32 UTCMMA threads
 
-  static constexpr int D_tQ = K_THEN_V ? 128 : 384, NUM_tQ_TILES = D_tQ / 64;
-  static constexpr int D_sQ = D_QK - D_tQ, NUM_sQ_TILES = D_sQ / 64;
+  static constexpr int D_tQ = 128, NUM_tQ_TILES = D_tQ / 64;
+  static constexpr int D_sQ = D_Q - D_tQ, NUM_sQ_TILES = D_sQ / 64;
   static_assert(D_sQ % 64 == 0 && D_tQ % 64 == 0 && D_sQ + D_tQ == D_Q);
 
   // Tensor memory columns
   struct tmem_cols {
     //   0 ~ D_V/2: output
     // 256 ~ 320: P
-    // 512-D_tQ/2 ~ 512: Q[D_QK-D_tQ:]
+    // 512-D_tQ/2 ~ 512: Q[D_Q-D_tQ:]
     static constexpr int o = 0;
     static constexpr int p = 256;
     static constexpr int q = 512 - D_tQ / 2;
@@ -138,24 +129,13 @@ struct KernelTemplate {
                                          UMMA::Major::K, UMMA::Major::K>{}));
 
   // CTA0 holds V[:, 0:D_V/2] and CTA1 holds V[:, D_V/2:D_V] in shared memory.
-  // A single N=256 MMA splits its B operand that way already; for D_V=512 we
-  // use a permutation layout so that each of the two MMAs takes half of its
-  // columns from each CTA.
-  using TiledMMA_O = std::conditional_t<
-      D_V == 256,
-      decltype(make_tiled_mma(
-          SM100_MMA_F16BF16_2x1SM_SS_NOELECT<
-              bf16, bf16, float, B_H, 256, UMMA::Major::K, UMMA::Major::MN>{})),
-      decltype(make_tiled_mma(
-          SM100_MMA_F16BF16_2x1SM_SS_NOELECT<bf16, bf16, float, B_H, 256,
-                                             UMMA::Major::K, UMMA::Major::MN>{},
-          Layout<Shape<_1, _1, _1>>{},
-          Tile<Int<128>, Layout<Shape<_128, _2, _2>, Stride<_1, _256, _128>>,
-               _16>{}))>;
+  using TiledMMA_O = decltype(make_tiled_mma(
+      SM100_MMA_F16BF16_2x1SM_SS_NOELECT<bf16, bf16, float, B_H, D_V,
+                                         UMMA::Major::K, UMMA::Major::MN>{}));
 
   template <typename TmaParams>
   static __device__ void sparse_attn_fwd_kernel_devfunc(
-      const Params& params, const TmaParams& tma_params);
+      const SparseMqaFwdParams& params, const TmaParams& tma_params);
 };
 
 }  // namespace sm100::prefill::sparse_mqa::head128_bf16

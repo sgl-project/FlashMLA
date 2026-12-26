@@ -401,11 +401,9 @@ std::vector<Tensor> sparse_mqa_prefill_interface(
         sm100::prefill::sparse_mqa::head64_fp8::run_sparse_mqa_fp8_fwd_kernel(
             params);
     } else if (is_head64) {
-        sm100::prefill::sparse_mqa::head64_bf16::run_sparse_fwd_phase1_kernel<
-            SparseAttnFwdMode::Prefill, D, D>(params);
+        sm100::prefill::sparse_mqa::head64_bf16::run_sparse_fwd_phase1_kernel(params);
     } else {
-        sm100::prefill::sparse_mqa::head128_bf16::run_sparse_fwd_phase1_kernel<
-            D, D>(params);
+        sm100::prefill::sparse_mqa::head128_bf16::run_sparse_fwd_phase1_kernel(params);
     }
     if (num_splits > 1) {
         sm100::prefill::sparse_mqa::combine_sparse_mqa_splits(params);
