@@ -371,6 +371,7 @@ struct Head64 {
       NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
     }
     if (warp_idx == 3) {
+      ku::tcgen05_after_thread_sync();
       cute::TMEM::Allocator1Sm().free(0, 512);
     }
   }

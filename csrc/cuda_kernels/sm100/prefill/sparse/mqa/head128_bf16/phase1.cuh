@@ -448,6 +448,7 @@ __device__ void KernelTemplate::sparse_attn_fwd_kernel_devfunc(
       // producers passed phase 0 before the final SV, so reuse phase 1.
       plan.bar_prologue_utccp.arrive(cta_idx ^ 1, lane_idx == 0);
       plan.bar_prologue_utccp.wait(1);
+      ku::tcgen05_after_thread_sync();
       cute::TMEM::Allocator2Sm().free(0, 512);
     }
   } else if (warpgroup_idx == 1) {
