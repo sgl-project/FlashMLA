@@ -365,6 +365,11 @@ struct Head64 {
       cute::tma_store_arrive();
     });
 
+    // Split stores skip the TMA barriers. Join all TMEM readers before free.
+    if (params.num_splits > 1) {
+      ku::tcgen05_before_thread_sync();
+      NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
+    }
     if (warp_idx == 3) {
       cute::TMEM::Allocator1Sm().free(0, 512);
     }

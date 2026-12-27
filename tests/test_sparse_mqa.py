@@ -78,7 +78,8 @@ def _make_inputs(
     indices = torch.randint(0, s_kv, (s_q, 1, topk), device="cuda", dtype=torch.int32, generator=generator)
     indices[::2, :, ::3] = -1
     indices[1::4, :, topk // 2 :] = -1
-    indices[s_q // 2] = -1
+    if s_q > 1:
+        indices[s_q // 2] = -1
     indices[1::3, :, 5::7] = s_kv
     lengths = None
     if features:
@@ -124,6 +125,18 @@ def test_sparse_mqa_fp8_and_bf16(
             assert torch.equal(actual, expected)
         else:
             torch.testing.assert_close(actual.float(), expected.float(), atol=2e-3, rtol=1e-2)
+
+
+@pytest.mark.parametrize("heads,s_q", [(16, 64), (128, 1)])
+def test_sparse_mqa_split_epilogue(blackwell, heads, s_q):
+    q, packed, decoded, indices, _, _ = _make_inputs(blackwell, heads, s_q, 1024, False)
+    ref = sparse_mqa_reference(q, decoded, indices, D**-0.5)
+    for fwd, kv in ((flash_mla.flash_mla_sparse_mqa_fwd, decoded),
+                    (flash_mla.flash_mla_sparse_mqa_fp8_fwd, packed)):
+        for _ in range(8):
+            result = fwd(q, kv, indices, D**-0.5, num_splits=4)
+            for actual, expected in zip(result, ref):
+                torch.testing.assert_close(actual.float(), expected.float(), atol=3e-3, rtol=2e-2)
 
 
 @pytest.mark.parametrize("heads", [1, 7, 65, 127])

@@ -438,7 +438,16 @@ __device__ void KernelTemplate::sparse_attn_fwd_kernel_devfunc(
       }
     }
 
+    // Split stores skip the TMA barriers. Join all TMEM readers before free.
+    if (is_split) {
+      ku::tcgen05_before_thread_sync();
+      NamedBarrier::arrive_and_wait(128, 0);
+    }
     if (warp_idx == 0) {
+      // Both CTAs must finish reading before the collective free. All V
+      // producers passed phase 0 before the final SV, so reuse phase 1.
+      plan.bar_prologue_utccp.arrive(cta_idx ^ 1, lane_idx == 0);
+      plan.bar_prologue_utccp.wait(1);
       cute::TMEM::Allocator2Sm().free(0, 512);
     }
   } else if (warpgroup_idx == 1) {
